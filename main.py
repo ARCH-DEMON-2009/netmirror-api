@@ -1033,11 +1033,41 @@ async def stream(
         except ApiError as exc:
             last_reason = exc.reason
             last_status = exc.status_code
+            if exc.status_code == 429 and not fresh:
+                # retry once with fresh=true (CDN rate limit on server IPs)
+                params["fresh"] = "1"
+                continue
             continue
 
         if not data.get("ok"):
             last_reason = data.get("reason") or "Playback source unavailable"
             last_status = 502
+            # try download-info for fresh URLs
+            di_params: dict[str, Any] = {"subjectId": sid, "_": int(time.time())}
+            if type == "tv":
+                di_params["se"] = selected_season
+                di_params["ep"] = selected_episode
+            try:
+                extra_info = await _upstream_json(client, "/api/download-info", di_params)
+            except ApiError:
+                extra_info = {}
+            if extra_info.get("ok") and extra_info.get("qualities"):
+                candidate_streams = _normalize_streams(
+                    data, _base_url(request), extra_info.get("qualities")
+                )
+                if candidate_streams:
+                    embed_data = data
+                    download_data = extra_info if extra_info.get("ok") else None
+                    streams = candidate_streams
+                    chosen_variant = {
+                        **candidate,
+                        "subjectId": data.get("subjectId") or sid,
+                        "detailPath": data.get("dp") or candidate_dp or "",
+                        "language": candidate.get("language") or "Default",
+                    }
+                    break
+            last_reason = "No playable streams found for this title"
+            last_status = 404
             continue
 
         di_params: dict[str, Any] = {"subjectId": sid, "_": int(time.time())}
@@ -1067,7 +1097,21 @@ async def stream(
         last_status = 404
 
     if not embed_data or not streams:
-        raise ApiError(last_status, last_reason)
+        watch = _watch_url(
+            request,
+            tmdbId,
+            subjectId,
+            type,
+            selected_season,
+            episode,
+            wanted_language or lang,
+            quality,
+        )
+        raise ApiError(
+            last_status,
+            last_reason,
+            {"watchUrl": watch, "hint": "Open /watch page in browser to play (required when CDN 429 blocks server IPs)."},
+        )
 
     proxy_token = await _fetch_proxy_token(
         client,
