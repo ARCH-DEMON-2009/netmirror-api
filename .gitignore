@@ -1,2 +1,5 @@
 .ideavo/project
 *.log
+__pycache__/
+*.pyc
+.venv/

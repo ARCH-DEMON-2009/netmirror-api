@@ -1,26 +1,41 @@
-# NetMirror Resolver
+# NetMirror API
 
-Small FastAPI service that resolves NetMirror direct MP4 streams as JSON.
+FastAPI service for a movies & series app: catalog search, full discovery catalog, title metadata, seasons/episodes, language variants, and playable stream URLs (with subtitles and a Range-enabled fallback proxy).
 
-NetMirror sends no CORS headers, so the browser cannot call its API
-directly — this service does the two API calls server-side and returns
-the stream URLs. **Video bytes never pass through here**: the browser
-plays NetMirror's own proxy URL (`net79.cc/api/proxy/video`) directly.
+Full integration guide: **[docs/api.md](docs/api.md)**
 
-## Endpoints
+## Main endpoints
 
-- `GET /` — health check
-- `GET /resolve?tmdbId=597&type=movie` — movie (Titanic)
-- `GET /resolve?tmdbId=1396&type=tv&season=1&episode=1` — TV episode (Breaking Bad S1E1)
+- `GET /health` — health check
+- `GET /search?q=avatar&page=1` — search movies and series
+- `GET /discover?type=movie&sort=popularity&page=1` — browse the full catalog (movies and TV)
+- `GET /trending?window=week` — trending titles
+- `GET /home` — home rails (includes native/direct titles)
+- `GET /hero` — hero banner titles
+- `GET /curated/{tab}` — curated lists
+- `GET /title/{type}/{tmdbId}` — full metadata
+- `GET /season/{type}/{tmdbId}/{season}` — season episodes
+- `GET /variants?tmdbId=597&type=movie` — available languages / dubs
+- `GET /stream?tmdbId=597&type=movie&quality=1080` — playable streams + captions
+- `GET /proxy?url=...` — allowlisted media proxy with Range support
 
-Picks the Hindi dub variant first, else Default. Returns qualities
-(1080/720/480/360) with proxy MP4 URLs, highest first.
+`/resolve` is an alias of `/variants`, and `/play` is an alias of `/stream`.
+Swagger UI is available at `/docs`.
 
-## Deploy (Render, free, no card)
+## Deploy on Vercel
 
-- Build Command: `pip install -r requirements.txt`
-- Start Command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-- Instance Type: Free
+This repo is preconfigured (`vercel.json`, `api/index.py`, `requirements.txt`).
 
-Env (optional): `NETMIRROR_BASE` to override the NetMirror domain
-(default `https://net79.cc` — the domain rotates).
+1. Push the repo to GitHub/GitLab/Bitbucket.
+2. Import it in Vercel and deploy with default settings.
+3. Use `https://YOUR-PROJECT.vercel.app` as your app's base URL.
+
+Optional env vars: `NETMIRROR_BASE` (default `https://net79.cc`), `PROXY_ALLOWED_HOSTS`, `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CA_BUNDLE`.
+
+## Local development
+
+```bash
+.venv/bin/uvicorn main:app --host 0.0.0.0 --port 4000
+```
+
+Or on Render: build `pip install -r requirements.txt`, start `uvicorn main:app --host 0.0.0.0 --port $PORT`.
