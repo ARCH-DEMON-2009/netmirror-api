@@ -1,11 +1,13 @@
 
 import os
+from urllib.parse import urlparse
+
 import httpx
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 NETMIRROR_BASE = os.environ.get(
     "NETMIRROR_BASE", "https://net79.cc"
@@ -18,6 +20,22 @@ _proxy = (
 )
 
 _verify = os.environ.get("SSL_CA_BUNDLE") or True
+
+_proxy_hosts = {
+    h.strip().lower()
+    for h in os.environ.get("PROXY_ALLOWED_HOSTS", "").split(",")
+    if h.strip()
+} or {"hakunaymatata.com", "net79.cc"}
+
+
+def _host_allowed(host):
+    if not host:
+        return False
+    host = host.lower()
+    for allowed in _proxy_hosts:
+        if host == allowed or host.endswith("." + allowed):
+            return True
+    return False
 
 
 @asynccontextmanager
@@ -235,3 +253,53 @@ async def resolve(
 @app.get("/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/proxy")
+async def proxy(request: Request, url: str = Query(...)):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return JSONResponse(
+            {"ok": False, "reason": "Invalid URL scheme"},
+            status_code=400
+        )
+    if not _host_allowed(parsed.hostname):
+        return JSONResponse(
+            {"ok": False, "reason": "Host not in proxy allowlist"},
+            status_code=403
+        )
+
+    client = app.state.client
+    fwd = {}
+    if "range" in request.headers:
+        fwd["Range"] = request.headers["range"]
+
+    req = client.build_request("GET", url, headers=fwd)
+    resp = await client.send(req, stream=True)
+
+    if resp.status_code >= 400:
+        code = resp.status_code
+        await resp.aclose()
+        return JSONResponse(
+            {"ok": False, "reason": f"Upstream returned {code}"},
+            status_code=code
+        )
+
+    out_headers = {}
+    for h in ("content-length", "content-type", "content-range", "accept-ranges"):
+        val = resp.headers.get(h)
+        if val:
+            out_headers[h] = val
+
+    async def gen():
+        try:
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+        finally:
+            await resp.aclose()
+
+    return StreamingResponse(
+        gen(),
+        status_code=resp.status_code,
+        headers=out_headers
+    )
