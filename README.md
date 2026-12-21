@@ -1,41 +1,50 @@
 # NetMirror API
 
-FastAPI service for a movies & series app: catalog search, full discovery catalog, title metadata, seasons/episodes, language variants, and playable stream URLs (with subtitles and a Range-enabled fallback proxy).
+FastAPI service powering a movies / series / anime streaming app: catalog browsing (home rails, tabs, language explore, discovery, search), title metadata and episodes, language variants, batch playability checks, and **playable stream resolution** with multi-quality URLs, subtitles and CORS-safe proxy fallbacks.
 
-Full integration guide: **[docs/api.md](docs/api.md)**
+**Live base URL:** `https://zxkai-tv.vercel.app`
+**Full integration guide for building the app:** **[docs/api.md](docs/api.md)**
+**Swagger UI:** `https://zxkai-tv.vercel.app/docs`
 
-## Main endpoints
+## Endpoints
 
 - `GET /health` — health check
-- `GET /search?q=avatar&page=1` — search movies and series
-- `GET /discover?type=movie&sort=popularity&page=1` — browse the full catalog (movies and TV)
-- `GET /trending?window=week` — trending titles
-- `GET /home` — home rails (includes native/direct titles)
+- `GET /tabs` — navigation tabs/categories (20)
+- `GET /home` — Netflix-style home rails (33)
 - `GET /hero` — hero banner titles
-- `GET /curated/{tab}` — curated lists
-- `GET /title/{type}/{tmdbId}` — full metadata
+- `GET /trending?window=week&page=1` — trending titles
+- `GET /curated/{tab}` — curated rails for a `/tabs` id
+- `GET /explore/categories` — valid explore slugs
+- `GET /explore/{category}?page=1` — native catalog by language/type (fully paginated)
+- `GET /discover?type=movie&sort=popularity&page=1` — full TMDB catalog with filters
+- `GET /search?q=avatar&page=1` — search movies / series / anime (includes playability)
+- `GET /title/{type}/{tmdbId}` — full metadata + playability (`catalog`)
 - `GET /season/{type}/{tmdbId}/{season}` — season episodes
 - `GET /variants?tmdbId=597&type=movie` — available languages / dubs
-- `GET /stream?tmdbId=597&type=movie&quality=1080` — playable streams + captions
-- `GET /proxy?url=...` — allowlisted media proxy with Range support
+- `GET /streamable?items=movie:27205,tv:1396` — batch playability (max 60)
+- `GET /stream?tmdbId=597&type=movie&quality=1080` — playable streams + captions + proxy fallbacks
+- `GET /proxy?url=...` — allowlisted, Range-enabled media/subtitle proxy
 
-`/resolve` is an alias of `/variants`, and `/play` is an alias of `/stream`.
-Swagger UI is available at `/docs`.
+`/resolve` aliases `/variants`; `/play` aliases `/stream`.
 
 ## Deploy on Vercel
 
-This repo is preconfigured (`vercel.json`, `api/index.py`, `requirements.txt`).
+This repo is preconfigured (`vercel.json`, root `main.py`, `requirements.txt`).
 
 1. Push the repo to GitHub/GitLab/Bitbucket.
-2. Import it in Vercel and deploy with default settings.
+2. Import it in Vercel and deploy with the "Other" preset (no build step).
 3. Use `https://YOUR-PROJECT.vercel.app` as your app's base URL.
 
 Optional env vars: `NETMIRROR_BASE` (default `https://net79.cc`), `PROXY_ALLOWED_HOSTS`, `HTTP_PROXY`, `HTTPS_PROXY`, `SSL_CA_BUNDLE`.
 
+## Deploy on Render
+
+Start command (see `Procfile`): `uvicorn main:app --host 0.0.0.0 --port $PORT`. After deploying, verify `GET /health` returns `{"service":"netmirror-api"}` — if it returns something else, the service is running a different repo.
+
 ## Local development
 
 ```bash
-.venv/bin/uvicorn main:app --host 0.0.0.0 --port 4000
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+uvicorn main:app --reload --port 4000
 ```
-
-Or on Render: build `pip install -r requirements.txt`, start `uvicorn main:app --host 0.0.0.0 --port $PORT`.

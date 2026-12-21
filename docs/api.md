@@ -1,471 +1,715 @@
-# NetMirror API Guide
+# NetMirror API — Complete Build Guide
 
-Base URL (after deploying to Vercel):
+A single-file FastAPI service that exposes a browsable movies / series / anime catalog and resolves **playable stream URLs** (multi-quality + subtitles + language dubs) for your app.
 
-```
-https://YOUR-PROJECT.vercel.app
-```
-
-All endpoints are `GET`, return JSON, and allow cross-origin requests (`Access-Control-Allow-Origin: *`), so you can call them directly from a web app, mobile web view, React Native, or any HTTP client.
-
-- Interactive Swagger UI: `https://YOUR-PROJECT.vercel.app/docs`
-- Health check: `GET /health`
+This document is written so another engineer or AI agent can build a complete streaming app from it end-to-end.
 
 ---
 
-## What this API gives your app
+## 1. Base URL
 
-1. **Search** any movie or series (`/search`)
-2. **Browse the full catalog** of movies and TV series with filters and pagination (`/discover`)
-3. **Trending, home rails, hero banners and curated lists** (`/trending`, `/home`, `/hero`, `/curated/{tab}`)
-4. **Full title metadata** including cast, genres, seasons, recommendations (`/title/{type}/{tmdbId}`, `/season/{type}/{tmdbId}/{season}`)
-5. **Available languages / dubs** for a title (`/variants`)
-6. **Playable stream URLs** at every quality plus subtitles (`/stream`)
-7. **Range-enabled media proxy** as a fallback if a client cannot load a direct CDN URL (`/proxy`)
+**Live production (verified working):**
+
+```
+https://zxkai-tv.vercel.app
+```
+
+- Swagger UI: `https://zxkai-tv.vercel.app/docs`
+- Health: `https://zxkai-tv.vercel.app/health` → `{"ok":true,"service":"netmirror-api","version":"6.0.0"}`
+
+> ⚠️ The Render URL previously shared (`https://utttttttttttttttttttttttttttttttttk-api-1.onrender.com`) is **not this service** — it serves a different "Utkarsh API Server". Use the Vercel URL above, or redeploy this repository to Render with the `Procfile` included (see §10).
+
+All examples below use `BASE=https://zxkai-tv.vercel.app`. Never hardcode a preview/localhost host into the app; store `BASE` in config.
 
 ---
 
-## Quick start (movies and series app)
+## 2. Conventions
 
-### 1. Search
+- **Every endpoint is `GET`** and returns JSON.
+- **CORS:** every response includes `Access-Control-Allow-Origin: *`, so the API is callable directly from a browser, WebView, React Native, Flutter, etc.
+- **Envelope:** most responses include `"ok": true|false`. Errors include `"ok": false` and a human-readable `"reason"`.
+- **Media items** are identified by one of:
+  - `tmdbId` (integer, TMDB id) — used with `/title`, `/season`, `/variants`, `/stream?tmdbId=`.
+  - `subjectId` (string) — the provider's internal id, used with `/stream?subjectId=`.
+  - `detailPath` (string slug) — optional, improves `/stream` reliability.
+- **Pagination:** list endpoints accept `page` (1-based) and return `totalPages` (and sometimes `totalResults`). Loop `page` until `page > totalPages`.
+- **Item portability:** an item returned by one endpoint may only carry *some* of these fields. See §4 for where `subjectId` / `streamable` are guaranteed.
 
-```bash
-curl "https://YOUR-PROJECT.vercel.app/search?q=avatar"
-```
-
-```js
-const res = await fetch(`${BASE_URL}/search?q=${encodeURIComponent(query)}&page=1`);
-const data = await res.json();
-// data.items = [{ tmdbId, type, title, year, poster, rating, overview, subjectId, detailPath, variants }]
-```
-
-### 2. Browse everything
-
-```bash
-# Movies, page 1
-curl "https://YOUR-PROJECT.vercel.app/discover?type=movie&sort=popularity&page=1"
-
-# TV series, page 1
-curl "https://YOUR-PROJECT.vercel.app/discover?type=tv&sort=popularity&page=1"
-```
-
-The response contains `page`, `totalPages`, `totalResults`, and `items`. Loop `page` from `1` to `totalPages` to walk the entire available catalog (tens of thousands of titles).
-
-### 3. Get title details and episodes
-
-```bash
-curl "https://YOUR-PROJECT.vercel.app/title/movie/597"
-curl "https://YOUR-PROJECT.vercel.app/title/tv/1396"
-curl "https://YOUR-PROJECT.vercel.app/season/tv/1396/1"
-```
-
-### 4. Get playable streams
-
-```bash
-# Movie
-curl "https://YOUR-PROJECT.vercel.app/stream?tmdbId=597&type=movie&quality=1080"
-
-# TV episode
-curl "https://YOUR-PROJECT.vercel.app/stream?tmdbId=1396&type=tv&season=1&episode=1&quality=720"
-
-# Choose a language (Hindi dub, etc.)
-curl "https://YOUR-PROJECT.vercel.app/stream?tmdbId=1396&type=tv&season=1&episode=1&lang=Hindi"
-
-# Direct subjectId from /home, /search, /variants or /title
-curl "https://YOUR-PROJECT.vercel.app/stream?subjectId=838354851242329272&type=tv&season=1&episode=1"
-```
-
-The response has sorted `streams` (highest resolution first), a `selected` stream based on your `quality` parameter, and `captions` with subtitle URLs.
-
-### 5. Play it
-
-```js
-const streamRes = await fetch(
-  `${BASE_URL}/stream?tmdbId=1396&type=tv&season=1&episode=1&quality=720`
-);
-const data = await streamRes.json();
-
-if (!data.ok) throw new Error(data.reason);
-
-const video = document.querySelector("video");
-video.src = data.selected.url;          // direct CDN URL, works in browsers (CORS enabled)
-video.play();
-
-// Optional subtitles (WebVTT/SRT track)
-data.captions.forEach((c) => {
-  const track = document.createElement("track");
-  track.kind = "subtitles";
-  track.label = c.name;
-  track.srclang = c.lang;
-  track.src = c.proxyUrl;               // proxied so browsers can fetch it cross-origin
-  video.appendChild(track);
-});
-```
-
-**Important:** stream URLs are signed and expire after a short period. Call `/stream` again before starting playback and when resuming old content instead of storing URLs forever.
-
-If a direct CDN URL fails to load on a particular device/network, retry with `selected.proxyUrl` (or any `streams[i].proxyUrl`). The proxy forwards `Range` requests and returns proper `206 Partial Content`, so seeking works.
-
----
-
-## Endpoint reference
-
-### `GET /health`
-
-Returns `{ "ok": true, "service": "netmirror-api", "version": "6.0.0" }`.
-
-### `GET /`
-
-With no parameters, returns API info and an endpoint map.
-With `tmdbId` or `subjectId`, behaves as a legacy resolver (language variants for `tmdbId`, qualities for `subjectId`). New apps should use `/stream`.
-
-### `GET /search`
-
-Search movies and series.
-
-| Param | Type | Required | Description |
-|---|---|---|---|
-| `q` | string | yes | Search text (e.g. `avatar`, `breaking bad`). `query` is accepted as an alias. |
-| `page` | int | no | Page number, default `1` |
-
-Response fields: `ok`, `query`, `page`, `totalPages`, `items[]`.
-
-Each item contains `tmdbId`, `type` (`movie`/`tv`), `title`, `year`, `poster`, `rating`, `overview`, `popularity`, `votes`, `streamable`, `subjectId`, `detailPath`, and `variants[]` (language-specific subject IDs).
-
-### `GET /discover`
-
-Browse the full available catalog with filters.
-
-| Param | Type | Description |
-|---|---|---|
-| `type` | `movie` \| `tv` | Media type. Default `movie`. |
-| `page` | int | Page number, default `1` |
-| `sort` | `popularity` \| `release` \| `rating` | Sort order |
-| `genre` | string/int | Genre name (`Action`, `Comedy`, `Drama`, `Sci-Fi`, `Anime`, ...) or TMDB genre id (`28`, `35`, ...) |
-| `year_from` | int | Minimum release year |
-| `year_to` | int | Maximum release year |
-| `country` | string | 2-letter country code, e.g. `KR` for Korean series |
-| `region` | string | 2-letter region code, e.g. `IN`, `US` |
-| `platform` | string | `Netflix`, `PrimeVideo`, `Crunchyroll`, etc. |
-
-Examples:
-
-```bash
-# Action movies sorted by popularity
-/discover?type=movie&genre=Action&sort=popularity&page=1
-
-# New releases in 2025-2026
-/discover?type=movie&sort=release&year_from=2025&year_to=2026&page=1
-
-# Korean drama series
-/discover?type=tv&country=KR&sort=popularity&page=1
-
-# Netflix movies
-/discover?type=movie&platform=Netflix&region=IN&page=1
-
-# Anime series
-/discover?type=tv&genre=Animation&sort=popularity&page=1
-```
-
-Response: `ok`, `page`, `totalPages`, `totalResults`, `platform`, `type`, `items[]`.
-
-### `GET /trending`
-
-| Param | Type | Description |
-|---|---|---|
-| `window` | `day` \| `week` | Trending window, default `day` |
-| `page` | int | Page number, default `1` |
-
-Response: `ok`, `window`, `page`, `totalPages`, `items[]`.
-
-### `GET /home`
-
-Returns server-curated home rails, including native/direct titles that are not in TMDB (`tmdbId: 0`, use their `subjectId` with `/stream`).
-
-Response: `{ rails: [{ title, items: [...] }] }`.
-
-Each item has `tmdbId`, `type`, `title`, `year`, `poster`, `backdrop`, `rating`, and usually `subjectId` and `detailPath`.
-
-### `GET /hero`
-
-Hero banner titles.
-
-| Param | Type | Description |
-|---|---|---|
-| `platform` | string | Optional, e.g. `Netflix` |
-| `type` | `movie` \| `tv` | Optional filter |
-| `country` | string | Optional 2-letter code, e.g. `KR` |
-
-Response: `ok`, `platform`, `items[]` with `tmdbId`, `type`, `title`, `year`, `backdrop`, `overview`, `rating`.
-
-### `GET /curated/{tab}`
-
-Curated lists and rails. Example tabs: `trending`, `netflix`, `prime`, `anime`, `kdrama`, `new-releases`. Tab names are passed through to the upstream catalog and are case-sensitive where applicable.
-
-Response includes `hero[]` and `rails[]`.
-
-### `GET /variants` (alias: `/resolve`)
-
-All language/dub variants for a title.
-
-| Param | Type | Required | Description |
-|---|---|---|---|
-| `tmdbId` | int | yes | TMDB id |
-| `type` | `movie` \| `tv` | no | Default `movie` |
-
-Response:
+### Error shape
 
 ```json
-{
-  "ok": true,
-  "tmdbId": 597,
-  "type": "movie",
-  "title": "Titanic",
-  "defaultSubjectId": "5390197429792821032",
-  "defaultDetailPath": "titanic-m7a9yt0abq6",
-  "totalVariants": 12,
-  "variants": [
-    {
-      "subjectId": "5390197429792821032",
-      "dubSubjectId": "5390197429792821032",
-      "language": "Default",
-      "isOriginal": false,
-      "detailPath": "titanic-m7a9yt0abq6"
-    },
-    {
-      "subjectId": "5089465579589829680",
-      "language": "Hindi dub",
-      "detailPath": "titanic-Wv5kKBZNX36"
-    }
-  ]
-}
+{ "ok": false, "reason": "Language 'Klingon' is not available for this title",
+  "availableLanguages": ["Default", "Hindi"] }
 ```
 
-### `GET /title/{type}/{tmdbId}`
+| Status | Meaning |
+|--------|---------|
+| `400` | Bad/missing parameters (missing `q`, unknown genre, both `tmdbId` and `subjectId`, …) |
+| `403` | `/proxy` tried a host outside its allowlist |
+| `404` | Resource not found, language unavailable, or no playable source |
+| `422` | FastAPI parameter validation (returns `errors: [{field, message}]`) |
+| `429` | The media CDN / upstream is rate-limiting this IP (see §7.3) |
+| `502` | Upstream returned an error / invalid JSON |
+| `504` | Upstream timed out |
 
-Full metadata for a movie or series: overview, poster, backdrop, year, rating, runtime, genres, cast, trailer key, seasons, recommendations, and a `catalog` block with `streamable`, `subjectId`, `detailPath`, `variants[]`, and `audioLangs[]`.
+---
+
+## 3. Endpoint index
+
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /health` | Liveness + version |
+| `GET /` | Self-description / endpoint index (or legacy resolver — see §8) |
+| `GET /tabs` | All home tabs/categories (20) with labels, colors, logos |
+| `GET /home` | Netflix-style home rails (33 rails) |
+| `GET /hero` | Hero banner items |
+| `GET /trending?window=day\|week&page=` | Trending titles |
+| `GET /curated/{tab}` | Curated rails for a tab id from `/tabs` |
+| `GET /explore/categories` | List of valid explore category slugs |
+| `GET /explore/{category}?page=` | Native catalog by language/type (full crawlable lists) |
+| `GET /discover?type=&page=&sort=&genre=&year_from=&year_to=&country=&region=&platform=` | Full TMDB catalog with filters |
+| `GET /search?q=&page=` | Search movies + series + anime |
+| `GET /title/{media_type}/{tmdb_id}` | Full metadata + playability (`catalog`) + recommendations |
+| `GET /season/{media_type}/{tmdb_id}/{season}` | Episode list for a season |
+| `GET /variants?tmdbId=&type=` | Available languages/dubs (subject ids) |
+| `GET /streamable?items=movie:597,tv:1396` | Batch-check playability (max 60) |
+| `GET /stream` | **Resolve playable streams** (multi-quality, captions, dubs, proxy fallbacks) |
+| `GET /play` | Alias of `/stream` |
+| `GET /proxy?url=` | Range-enabled CORS proxy for media + subtitles |
+
+---
+
+## 4. Where do `subjectId`, `detailPath`, and `streamable` come from?
+
+This matters for building a reliable UI. Different endpoints expose different fields:
+
+| Source | `subjectId` | `detailPath` | `streamable` | Notes |
+|--------|:-----------:|:------------:|:------------:|-------|
+| `/search` items | ✅ | ✅ | ✅ | **Best source for direct playback.** |
+| `/home` rails items | ✅ | ⚠️ may be null | ❌ | `tmdbId: 0`, `source: "aoneroom-direct"`; play with `subjectId`. |
+| `/curated/{tab}` native items | ✅ | ✅ | ❌ | `source: "aoneroom-direct"`, often negative `tmdbId`. |
+| `/curated/{tab}` TMDB items | ❌ | ❌ | ❌ | Positive `tmdbId`; hydrate via `/title`. |
+| `/explore/{category}` items | ✅ | ✅ | ❌ | Native only; play with `subjectId`. |
+| `/discover` items | ❌ | ❌ | ❌ | Positive `tmdbId`; hydrate via `/title` or `/streamable`. |
+| `/title/{type}/{id}` → `catalog` | ✅ | ✅ | ✅ | Authoritative playability. |
+| `/variants` | ✅ (per variant) | ✅ | ❌ | Best for language selection. |
+| `/trending` items | ❌* | ❌* | ❌* | Augment like `/discover`. |
+
+**Rule of thumb for the app:**
+1. If an item already has `subjectId` → call `/stream?subjectId=...&type=...`.
+2. If it only has `tmdbId` → call `/title/{type}/{tmdbId}` first; if `catalog.streamable` is `true`, play with `catalog.subjectId` (or just `/stream?tmdbId=...`).
+3. To grey out unplayable cards, batch-check `/streamable`.
+
+---
+
+## 5. Browse & discover
+
+### 5.1 `GET /tabs`
+
+Returns the tabs to render in the app's navigation (20 items).
 
 ```bash
-/title/movie/597
-/title/tv/1396
+curl "$BASE/tabs"
 ```
-
-### `GET /season/{type}/{tmdbId}/{season}`
-
-Episode list and season metadata for a series.
-
-```bash
-/season/tv/1396/1
-```
-
-Response: `ok`, `season`, `name`, `overview`, `episodes[]` where each episode has `episode`, `name`, `overview`, `airDate`, `runtime`, `still`, `rating`.
-
-> If the upstream has no episode metadata for a season, you can still call `/stream` with the season and episode numbers and it will resolve playable streams.
-
-### `GET /stream` (alias: `/play`)
-
-Resolves playable streams. Provide **either** `tmdbId` **or** `subjectId`.
-
-| Param | Type | Required | Description |
-|---|---|---|---|
-| `tmdbId` | int | option A | TMDB id of the title |
-| `type` | `movie` \| `tv` | no | Default `movie` |
-| `subjectId` | string | option B | Direct upstream subject id (from `/home`, `/search`, `/variants`, `/title`) |
-| `dp` | string | no | `detailPath` (optional, passed to upstream; safe to include) |
-| `season` | int | TV only | Season number, default `1` for TV |
-| `episode` | int | TV only | Episode number, default `1` for TV |
-| `lang` / `language` | string | no | Preferred language, e.g. `Hindi`, `English`, `Default`, `Tamil`, `Spanish`. Partial match works (`Hindi` matches `Hindi dub`). Defaults to the title's default/original variant. |
-| `quality` | string | no | `best`/`auto` or a resolution: `1080`, `720`, `480`, `360` |
-| `fresh` | bool | no | `true` asks upstream to bypass cache and mint new signatures |
-
-Response:
 
 ```json
-{
-  "ok": true,
-  "tmdbId": 1396,
-  "subjectId": "6207982430134357800",
-  "type": "tv",
-  "title": "Breaking Bad S1-S5",
-  "year": "2008",
-  "poster": "https://...",
-  "detailPath": "breaking-bad-ej6Bp0MCAo7",
-  "season": 1,
-  "episode": 1,
-  "language": "Default",
-  "availableVariants": [
-    { "subjectId": "6207982430134357800", "language": "Default", "detailPath": "...", "original": false },
-    { "subjectId": "1382465867459478920", "language": "Hindi dub", "detailPath": "...", "original": false }
-  ],
-  "availableLanguages": ["Default", "Arabic sub", "French dub", "Hindi dub"],
-  "mode": "proxy",
-  "totalStreams": 4,
-  "streams": [
-    {
-      "resolution": 1080,
-      "size": 1439519712,
-      "codec": null,
-      "id": "1410070013112977200",
-      "url": "https://bcdn...hakunaymatata.com/...mp4?sign=...&t=...",
-      "proxyUrl": "https://YOUR-PROJECT.vercel.app/proxy?url=https%3A%2F%2F...",
-      "proxyPath": "/proxy?url=https%3A%2F%2F..."
-    }
-  ],
-  "selected": {
-    "resolution": 720,
-    "url": "https://...",
-    "proxyUrl": "https://.../proxy?url=..."
+{ "ok": true, "totalTabs": 20, "tabs": [
+  { "id": "trending", "label": "Trending", "kind": "trending", "color": "#ff6b00", "order": 0 },
+  { "id": "Movies", "label": "Movies", "kind": "curated", "color": "#e50914", "icon": "🎬", "order": 10 },
+  { "id": "Netflix", "label": "Netflix", "kind": "provider", "color": "#e50914",
+    "logoPath": "/pbpMk2JmcoNnQwx5JGpXngfoWtp.jpg", "order": 20 },
+  { "id": "Hindi", "label": "Hindi", "kind": "curated", "color": "#ff9933", "icon": "🇮🇳", "order": 30 }
+] }
+```
+
+`kind` values: `trending`, `curated`, `provider`, `country` (e.g. `KDrama`). `logoPath` is a TMDB path → prefix `https://image.tmdb.org/t/p/w92` (or `/w185`).
+
+Full id list: `trending, Movies, Series, Netflix, PrimeVideo, JioHotstar, AppleTV, SonyLIV, Zee5, MX, Crunchyroll, Hindi, Tamil, Telugu, Hollywood, Korean, AnimeAll, Universes, Awards, KDrama`.
+
+### 5.2 `GET /home`
+
+Netflix-style home rails. 33 rails of ready-to-render cards.
+
+```bash
+curl "$BASE/home"
+```
+
+```json
+{ "rails": [
+  { "title": "Popular Series", "items": [
+    { "tmdbId": 0, "type": "tv", "title": "Frisco King",
+      "subjectId": "838354851242329272", "detailPath": null, "source": "aoneroom-direct" }
+  ]}
+]}
+```
+
+### 5.3 `GET /hero`
+
+```bash
+curl "$BASE/hero"                       # all
+curl "$BASE/hero?platform=Netflix&type=movie&country=IN"
+```
+Returns hero/billboard items (same card shape as above). Optional `platform`, `type` (`movie|tv`), `country` (2-letter ISO).
+
+### 5.4 `GET /trending`
+
+```bash
+curl "$BASE/trending?window=week&page=1"
+```
+Returns `items` + `totalPages`. Items are TMDB-backed → hydrate with `/title` before playback.
+
+### 5.5 `GET /curated/{tab}`
+
+Returns `{ ok, tab, hero, rails:[{key,title,ranked,logo,auto,items}] }` for a `/tabs` id. Ids are **case-sensitive** (`Movies`, `Netflix`, `AnimeAll`). Some curated tabs are empty for certain ids — fall back to `/discover` or `/explore`.
+
+Rails whose `auto` starts with `auto:` (e.g. `auto: tmdbTrendingPlayable:week`) are pre-filtered to playable titles.
+
+### 5.6 `GET /explore/categories` and `GET /explore/{category}`
+
+The **native catalog** (titles hosted directly, reliable `subjectId`). Great for language browsing and complete pagination.
+
+```bash
+curl "$BASE/explore/categories"
+curl "$BASE/explore/hindi?page=1"
+curl "$BASE/explore/korean?page=3"
+```
+
+```json
+{ "ok": true, "category": "hindi", "label": "Hindi",
+  "page": 1, "totalPages": 25, "totalTitles": 11764, "count": 60,
+  "items": [
+    { "subjectId": "1725055311972548808", "detailPath": "the-wonderfools-efSi79QLq32",
+      "title": "The Wonderfools", "year": "2026", "type": "tv",
+      "poster": "https://pbcdnw.aoneroom.com/image/2026/06/25/e2315aea8a05b5d31c64700078ebe4a8.jpg",
+      "source": "native" }
+  ] }
+```
+
+Valid categories: `all, movie, tv, english, hindi, hindi-dubbed, japanese, kannada, korean, malayalam, tamil, tamil-dubbed, telugu, telugu-dubbed`.
+
+**Play these directly:** `GET /stream?subjectId={subjectId}&type={type}&dp={detailPath}` (add `season`/`episode` for TV).
+
+### 5.7 `GET /discover`
+
+The complete TMDB-backed catalog with filters (tens of thousands of titles).
+
+```bash
+curl "$BASE/discover?type=movie&sort=popularity&page=1"
+curl "$BASE/discover?type=tv&genre=anime&page=1"
+curl "$BASE/discover?type=movie&genre=28&year_from=2020&year_to=2026&country=IN"
+curl "$BASE/discover?type=tv&region=KR&platform=Netflix&sort=rating"
+```
+
+```json
+{ "ok": true, "page": 1, "totalPages": 1001, "totalResults": 20001,
+  "type": "movie", "platform": null,
+  "items": [
+    { "tmdbId": 1003596, "type": "movie", "title": "Avengers: Doomsday", "year": "2026",
+      "poster": "https://image.tmdb.org/t/p/w185/....jpg", "backdrop": "...",
+      "rating": 6.682, "overview": "...", "popularity": 123.4 }
+  ] }
+```
+
+Parameters:
+- `type` — `movie` (default) or `tv`.
+- `sort` — `popularity` (default), `release`, `rating`.
+- `genre` — a name (`action, adventure, animation, anime, comedy, crime, documentary, drama, family, fantasy, history, horror, music, mystery, romance, science fiction, thriller, war, western`) **or** a TMDB genre id (`28, 16, …`). Anime = `animation`/`16`.
+- `year_from`, `year_to` — integers.
+- `country`, `region` — 2-letter ISO codes (uppercased automatically).
+- `platform` — provider name (e.g. `Netflix`, `PrimeVideo`, `Crunchyroll`).
+
+> `/discover` items are **not** playability-annotated. Use `/title` or `/streamable` (§6) before showing a "Play" button.
+
+### 5.8 `GET /search`
+
+Hybrid search across movies, series and anime. **Returns playability, `subjectId` and `detailPath` directly** — the most convenient browse→play path.
+
+```bash
+curl "$BASE/search?q=one%20piece&page=1"
+```
+
+```json
+{ "ok": true, "query": "one piece", "page": 1, "totalPages": 1,
+  "items": [
+    { "tmdbId": 37854, "type": "tv", "title": "One Piece", "year": "1999",
+      "poster": "https://image.tmdb.org/t/p/w185/....jpg", "rating": 8.7, "overview": "...",
+      "streamable": true, "subjectId": "2867356962868579120",
+      "detailPath": "one-piece-CTqWaizwOp3",
+      "variants": [{ "subjectId": "2867356962868579120", "title": "One Piece",
+                     "watchUrl": "https://h5.aoneroom.com/movie/one-piece-CTqWaizwOp3" }],
+      "cta": "Watch Now" }
+  ] }
+```
+
+`q` is required (alias `query`). `streamable:false` items have no `subjectId`.
+
+---
+
+## 6. Title details, seasons, languages, playability
+
+### 6.1 `GET /title/{media_type}/{tmdb_id}`
+
+`media_type` = `movie` | `tv`. Returns full metadata, cast, trailers, recommendations and a `catalog` block that tells you **how to play it**.
+
+```bash
+curl "$BASE/title/movie/27205"      # Inception
+curl "$BASE/title/tv/1396"          # Breaking Bad
+```
+
+```json
+{ "ok": true, "type": "movie", "title": "Inception", "year": "2010",
+  "overview": "...", "poster": "...", "backdrop": "...", "runtime": 148,
+  "genres": [{ "id": 28, "name": "Action" }],
+  "cast": [{ "personId": 6193, "name": "Leonardo DiCaprio", "character": "Dom Cobb", "photo": "..." }],
+  "trailerKey": "...",
+  "catalog": {
+    "streamable": true,
+    "subjectId": "6391474290696802080",
+    "detailPath": "inception-e1BOR6f19C7",
+    "variants": [ ... ],
+    "audioLangs": [],
+    "nativeSeasons": null
   },
-  "mp4": "https://...",
-  "captions": [
-    {
-      "lang": "en",
-      "name": "English",
-      "url": "https://cacdn...hakunaymatata.com/...srt?...",
-      "proxyUrl": "https://YOUR-PROJECT.vercel.app/proxy?url=https%3A%2F%2F...",
-      "proxyPath": "/proxy?url=https%3A%2F%2F..."
-    }
-  ],
-  "dubs": [
-    { "subjectId": "...", "language": "Original Audio", "detailPath": "...", "original": true }
-  ]
+  "recommendations": [{ "tmdbId": 9620, "type": "movie", "title": "Paycheck", "year": "2003", "poster": "..." }]
 }
 ```
 
-Field guide:
+**Build the detail screen from this.** If `catalog.streamable` is `false`, show a "Not available" state instead of a player.
 
-- `streams` — all available qualities, highest first.
-- `selected` — the stream matching `quality` (or the highest one if `quality` is omitted / `best`).
-- `url` — direct CDN MP4 URL. The CDN sends `Access-Control-Allow-Origin: *`, so browsers can play it directly. Use this first.
-- `proxyUrl` — absolute URL through this API's `/proxy`. Use as a fallback if the direct URL fails (network restriction, CORS issue, etc.). It supports HTTP Range so seeking works.
-- `captions` — subtitles with direct `url` and CORS-friendly `proxyUrl`.
-- `availableVariants` / `availableLanguages` — pass any language to `lang` to switch audio/dub.
-- `dubs` — dub list reported by upstream for the resolved title.
+> For a title's **language list**, prefer `/variants` over `catalog.variants` — `catalog.variants` is sometimes populated with junk values.
 
-Error responses are JSON: `{ "ok": false, "reason": "..." }` with an appropriate HTTP status (`400`, `404`, `429`, `502`, `504`). When a requested `lang` is unavailable, the response includes `availableLanguages`.
+### 6.2 `GET /season/{media_type}/{tmdb_id}/{season}`
 
-### `GET /proxy`
-
-Streams upstream media or subtitles through the API.
-
-| Param | Type | Required | Description |
-|---|---|---|---|
-| `url` | string | yes | Full upstream URL to fetch. Only allowlisted hosts are accepted (`*.hakunaymatata.com`, `*.aoneroom.com`, NetMirror mirror domains, plus `PROXY_ALLOWED_HOSTS`). |
-
-Headers forwarded: `Range`, `If-Range`. Response preserves `Content-Length`, `Content-Type`, `Content-Range`, `Accept-Ranges`, and adds CORS headers. Supports `HEAD`.
-
-> Prefer direct `url` from `/stream` for video playback. Use `/proxy` only as a fallback, because streaming video through a serverless function consumes bandwidth and function time.
-
----
-
-## App integration blueprint
-
-### Home screen
-
-1. Call `/home` for rails, `/hero` for the hero banner, and `/trending?window=week` for trending.
-2. Render posters directly from the `poster` URLs (TMDB / CDN images work in `<img>` tags without a proxy).
-3. For an item:
-   - If it has a `tmdbId > 0`, open details with `/title/{type}/{tmdbId}`.
-   - If it has `subjectId` (including `tmdbId: 0` native items), go straight to `/stream?subjectId=...&type=...`.
-
-### Search screen
-
-- Debounce input, call `/search?q=...&page=1`.
-- Render `items`; selecting an item opens details using `tmdbId` + `type`.
-
-### Browse / category screen
-
-- Call `/discover` with `type`, filters, and `page`.
-- Use `totalPages` for infinite scroll or pagination. This covers all available movies and series in the catalog.
-
-### Details screen
-
-- Movie: `/title/movie/{tmdbId}` → show metadata, then Play → `/stream?tmdbId={tmdbId}&type=movie&quality=best`.
-- Series: `/title/tv/{tmdbId}` → show seasons; on season select call `/season/tv/{tmdbId}/{season}`; on episode select call `/stream?tmdbId={tmdbId}&type=tv&season={s}&episode={e}&quality=best`.
-- Language picker: use `catalog.variants` / `/variants` languages, then pass `lang=<language>` to `/stream`.
-
-### Player checklist ("make sure it plays properly")
-
-1. Always fetch a fresh `/stream` response right before playback; signed URLs expire.
-2. Use `data.selected.url` first.
-3. Listen for the video `error` event; if it fails, retry with `data.selected.proxyUrl`.
-4. If the proxy still fails, retry once with `/stream?...&fresh=true` to get new signatures, and optionally try the next quality down.
-5. For TV, use `/season/.../{season}` to populate the episode list and include `season` + `episode` in `/stream`.
-6. Add captions via `<track src={caption.proxyUrl}>`; direct caption URLs may be blocked by cross-origin rules.
-7. Check `data.ok` before using the response and surface `data.reason` on failure.
-
-### Minimal player helper
-
-```js
-const BASE = "https://YOUR-PROJECT.vercel.app";
-
-export async function playTitle(videoEl, params) {
-  const qs = new URLSearchParams(params);
-  const res = await fetch(`${BASE}/stream?${qs}`);
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.reason);
-
-  const sources = [data.selected?.url, data.selected?.proxyUrl].filter(Boolean);
-  let index = 0;
-
-  const tryNext = () => {
-    if (index >= sources.length) return;
-    videoEl.src = sources[index++];
-    videoEl.play().catch(() => {});
-  };
-
-  videoEl.onerror = tryNext;
-  tryNext();
-
-  return data;
-}
-```
-
----
-
-## Deployment on Vercel
-
-This repository is already configured for Vercel:
-
-- `api/index.py` — FastAPI app (self-contained serverless entrypoint)
-- `main.py` — re-exports `app` so `uvicorn main:app` still works locally
-- `vercel.json` — routes every path to the Python function and sets `maxDuration` to 60s
-- `requirements.txt` — Python dependencies
-
-Steps:
-
-1. Push this repository to GitHub/GitLab/Bitbucket.
-2. In Vercel, **Add New → Project** and import the repository.
-3. Keep the default settings (Framework Preset: Other / no build command needed). Vercel detects `api/index.py` and installs `requirements.txt`.
-4. Deploy. Your base URL is `https://<project-name>.vercel.app`.
-5. Verify:
-   - `https://<project-name>.vercel.app/health` → `{"ok":true,...}`
-   - `https://<project-name>.vercel.app/search?q=avatar` → results
-   - `https://<project-name>.vercel.app/stream?tmdbId=597&type=movie` → streams
-
-Optional environment variables (Vercel → Project → Settings → Environment Variables):
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `NETMIRROR_BASE` | `https://net79.cc` | Upstream API base. Change if the upstream domain rotates. |
-| `PROXY_ALLOWED_HOSTS` | built-in allowlist | Comma-separated extra hostnames allowed through `/proxy` (subdomains included). |
-| `HTTP_PROXY` / `HTTPS_PROXY` | unset | Optional outbound proxy for upstream requests. |
-| `SSL_CA_BUNDLE` | unset | Optional custom CA bundle path. |
-
-Local development:
+Episode list for a TV season.
 
 ```bash
-python -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/uvicorn main:app --host 0.0.0.0 --port 4000
+curl "$BASE/season/tv/1396/1"
+```
+
+```json
+{ "ok": true, "season": 1, "name": "Season 1", "episodes": [
+  { "episode": 1, "name": "Pilot", "overview": "...",
+    "still": "https://image.tmdb.org/t/p/w342/....jpg", "airDate": "2008-01-20" }
+] }
+```
+
+### 6.3 `GET /variants`
+
+Available languages/dubs and their `subjectId`s.
+
+```bash
+curl "$BASE/variants?tmdbId=1396&type=tv"
+```
+
+```json
+{ "ok": true, "tmdbId": 1396, "type": "tv", "title": "Breaking Bad",
+  "defaultSubjectId": "...", "defaultDetailPath": "...",
+  "totalVariants": 3,
+  "variants": [
+    { "subjectId": "...", "dubSubjectId": "...", "language": "Default", "detailPath": "..." },
+    { "subjectId": "...", "dubSubjectId": "...", "language": "Hindi",  "detailPath": "..." }
+  ] }
+```
+
+Use `language` values as the `lang` param on `/stream`. `/resolve` is an alias.
+
+### 6.4 `GET /streamable` (batch playability check)
+
+Check up to **60** titles in one call (internal concurrency 12). Use it to grey-out cards.
+
+```bash
+curl "$BASE/streamable?items=movie:27205,tv:1396,movie:157336"
+```
+
+```json
+{ "ok": true, "requested": 3, "streamableCount": 2, "items": [
+  { "type": "movie", "tmdbId": 27205, "title": "Inception", "streamable": true,
+    "subjectId": "6391474290696802080", "detailPath": "inception-e1BOR6f19C7" },
+  { "type": "tv", "tmdbId": 1396, "title": "Breaking Bad", "streamable": true,
+    "subjectId": "6207982430134357800", "detailPath": "breaking-bad-ej6Bp0MCAo7" },
+  { "type": "movie", "tmdbId": 157336, "title": "Interstellar", "streamable": false,
+    "subjectId": null, "detailPath": null }
+] }
+```
+
+`items` format: `type:tmdbId[,type:tmdbId,...]` (also accepts `-` or `/` as separator). Max `limit=60`.
+
+---
+
+## 7. Playback
+
+### 7.1 `GET /stream`
+
+Resolves fresh, signed, playable media URLs plus subtitles and language options. Accepts **either** `tmdbId` **or** `subjectId`.
+
+| Param | Required | Description |
+|-------|:--------:|-------------|
+| `tmdbId` | one of | TMDB id |
+| `subjectId` | one of | Provider subject id (from search/home/curated/explore) |
+| `type` | – | `movie` (default) or `tv` |
+| `season`, `episode` | TV | 1-based; default `1` for TV |
+| `lang` / `language` | – | Preferred language from `/variants`, e.g. `Hindi` |
+| `quality` | – | `best`/`auto` (default) or `2160`/`1080`/`720`/`480`/`360` |
+| `dp` | – | `detailPath` hint (recommended with `subjectId`) |
+| `fresh` | – | Hint to bypass upstream caches |
+
+```bash
+# Movie by TMDB id
+curl "$BASE/stream?tmdbId=27205&type=movie&quality=1080"
+
+# TV episode, Hindi dub
+curl "$BASE/stream?tmdbId=1396&type=tv&season=1&episode=1&lang=Hindi"
+
+# Native title by subject id (from /explore, /home, /curated)
+curl "$BASE/stream?subjectId=1725055311972548808&type=tv&dp=the-wonderfools-efSi79QLq32&season=1&episode=1"
+```
+
+Response (abridged):
+
+```json
+{ "ok": true, "tmdbId": 27205, "subjectId": "6391474290696802080",
+  "type": "movie", "title": "Inception", "year": "2010", "language": "Default",
+  "season": null, "episode": null,
+  "availableLanguages": ["Default", "Hindi"],
+  "totalStreams": 3,
+  "mode": "proxy",
+  "streams": [
+    { "resolution": 1080, "size": 2414667149, "codec": "h264",
+      "url": "https://bcdnxw.hakunaymatata.com/...mp4?sign=...&t=...",
+      "proxyUrl": "https://zxkai-tv.vercel.app/proxy?url=...",
+      "proxyPath": "/proxy?url=...",
+      "upstreamProxyUrl": "https://zxkai-tv.vercel.app/proxy?url=https%3A%2F%2Fnet79.cc%2Fapi%2Fproxy%2Fvideo...",
+      "upstreamProxyDirect": "https://net79.cc/api/proxy/video?url=...&exp=...&sig=..." },
+    { "resolution": 480, ... }, { "resolution": 360, ... }
+  ],
+  "selected": { "resolution": 1080, "url": "...", "proxyUrl": "...", "upstreamProxyUrl": "..." },
+  "mp4": "https://bcdnxw.hakunaymatata.com/...mp4?sign=...&t=...",
+  "proxyUrl": "https://zxkai-tv.vercel.app/proxy?url=...",
+  "upstreamProxyUrl": "https://zxkai-tv.vercel.app/proxy?url=https%3A%2F%2Fnet79.cc%2Fapi%2Fproxy%2Fvideo...",
+  "fallbackChain": ["url", "proxyUrl", "upstreamProxyUrl"],
+  "captions": [
+    { "lang": "en", "name": "English",
+      "url": "https://cacdn.hakunaymatata.com/subtitle/....srt?Policy=...",
+      "proxyUrl": "https://zxkai-tv.vercel.app/proxy?url=...", "proxyPath": "/proxy?url=..." }
+  ],
+  "dubs": [ { "subjectId": "...", "language": "Hindi", "detailPath": "...", "original": false } ]
+}
+```
+
+Key fields:
+- `streams[]` — all qualities, **highest resolution first**. Each has a direct `url` and two proxy URLs.
+- `selected` — one stream chosen by `quality` (nearest ≤ requested, else nearest available).
+- `mp4` / `proxyUrl` / `upstreamProxyUrl` — shortcuts for `selected`.
+- `captions[]` — subtitles (`.srt`), already proxied for CORS.
+- `availableLanguages` / `dubs[]` — languages you can pass back as `lang`.
+
+### 7.2 Playback fallback chain (implement this in the player)
+
+Signed URLs are short-lived (~10 min) and the CDN may rate-limit. Try, in order, for `selected`:
+
+```
+1. stream.url               → direct CDN (fastest; CORS-enabled, Range works)
+2. stream.proxyUrl          → this API's /proxy wrapping the CDN URL
+3. stream.upstreamProxyUrl  → this API's /proxy wrapping the provider's own proxy
+```
+
+Player logic:
+
+```ts
+async function play(title) {
+  // Re-resolve right before playback so signed URLs are fresh.
+  const s = await getJSON(`/stream?${toQuery(title)}`);
+  const candidates = [
+    s.selected.url,
+    s.selected.proxyUrl,
+    s.selected.upstreamProxyUrl,
+  ].filter(Boolean);
+
+  for (const src of candidates) {
+    try { await attachAndPlay(src); return; }
+    catch (e) { /* try next candidate */ }
+  }
+  showError("This title can't be played right now. Please retry.");
+}
+```
+
+- Re-call `/stream` (with `fresh=true`) when a URL 403s/expires, or on each `play` click.
+- Use `selected.proxyUrl` for `<video>` if the direct host is blocked by CORS in the browser (most CDN hosts do send `Access-Control-Allow-Origin: *`, so direct usually works).
+- For TV, re-resolve `/stream` per episode.
+
+### 7.3 HTTP 429 handling (important)
+
+The media CDN (`*.hakunaymatata.com`) rate-limits aggressively and may return **`429 Too Many Requests`**, sometimes tied to the caller's IP/region. If you see `429`:
+
+1. Retry the same URL after 1–3 s (exponential backoff, 2–3 tries).
+2. Switch to the next URL in the fallback chain (proxy → upstream proxy).
+3. Re-resolve `/stream?fresh=true` to mint a new signed URL.
+4. As a last resort, show a friendly "try again in a moment" message.
+
+The `/proxy` endpoint itself also returns `429` (JSON `{ok:false,reason:"Upstream CDN rate limited this request"}`) when the CDN refuses, so the player should catch non-2xx responses from `proxyUrl` and continue down the chain.
+
+> Verified from the build sandbox: both the direct CDN and the provider proxy can 429 due to IP-based limiting. Captions and catalog/metadata endpoints are **not** rate-limited and always work. From a normal user device the media hosts typically serve bytes normally.
+
+### 7.4 Subtitles
+
+Each `captions[]` entry has `url` (signed `.srt`) and `proxyUrl` (CORS-safe). Fetch the subtitle text and feed it to your player:
+
+```js
+const srt = await fetch(caption.proxyUrl).then(r => r.text());
+// convert SRT → cues, or pass to your player's addTextTrack()
+```
+
+Captions are served with `Range` support (`206 Partial Content`).
+
+### 7.5 `GET /proxy?url=…`
+
+Streaming, Range-enabled, CORS-enabled reverse proxy.
+
+```bash
+curl -r 0-1023 "$BASE/proxy?url=https%3A%2F%2Fcacdn.hakunaymatata.com%2Fsubtitle%2F....srt%3FPolicy%3D..." -o part.bin
+```
+
+- Only `http`/`https`, standard ports (`80`/`443`).
+- Allowlisted hosts: `*.hakunaymatata.com`, `*.aoneroom.com`, `net79.cc`, `net78.cc`, `netmirror(s).vip` (extend with env `PROXY_ALLOWED_HOSTS`, comma-separated).
+- Forwards `Range` / `If-Range`, returns `206` with `Accept-Ranges: bytes`. Supports `GET` and `HEAD`.
+- Returns `403` for non-allowlisted hosts.
+
+> If the upstream redirects to another host, the server follows it internally; the allowlist check applies to the initial `url`.
+
+---
+
+## 8. Legacy: `/` as a resolver
+
+`GET /` with no params returns a JSON index of endpoints. If you pass `tmdbId` **or** `subjectId` it behaves like a metadata/link resolver (variants for `tmdbId`; quality links for `subjectId`). **New clients should use `/stream` and `/variants` instead.**
+
+---
+
+## 9. Recommended app flows
+
+### Browse → Detail → Play (TMDB items)
+
+```
+/tabs ─┐
+/home ─┼─▶ render cards
+/curated/{tab} ─┘        │
+                         ▼ (user taps a card)
+   card has subjectId? ──yes──▶ /stream?subjectId=…&type=…
+          │no (tmdbId only)
+          ▼
+   /title/{type}/{tmdbId}  ── catalog.streamable?
+          │false → show "Unavailable"
+          │true  → /stream?tmdbId={tmdbId}&type={type}[&season&episode&lang]
+          ▼
+   player: try url → proxyUrl → upstreamProxyUrl
+```
+
+### Native catalog → Play (language browsing)
+
+```
+/explore/{category}?page=1..totalPages  → items(subjectId, detailPath, type)
+  → /stream?subjectId=…&type=…&dp=…[&season&episode]
+```
+
+### Search → Play
+
+```
+/search?q=… → items(streamable, subjectId, detailPath)
+  streamable ? /stream?subjectId=…&type=… : "Unavailable"
+```
+
+### Language selection
+
+```
+/variants?tmdbId=&type= → variants[].language
+  → /stream?tmdbId=&type=&lang={language}
 ```
 
 ---
 
-## Notes and limits
+## 10. Deployment
 
-- **Expiring URLs:** CDN stream URLs carry `sign` and `t` query parameters. Refetch `/stream` for every new playback session.
-- **Upstream availability:** Catalog and streams come from the upstream service. If upstream rotates its domain, set `NETMIRROR_BASE` in Vercel and redeploy.
-- **Rate limits:** If upstream/CDN returns `429`, wait briefly and retry (or use another quality/direct URL). Responses use `{ "ok": false, "reason": "..." }` with status `429`.
-- **Vercel function duration:** `vercel.json` sets `maxDuration: 60`. Long video streaming through `/proxy` is limited by that duration, which is why direct CDN URLs are recommended for playback.
-- **No API key required.**
+### Vercel (production)
+
+- Entrypoint: root `main.py` exports `app` (FastAPI). `vercel.json`:
+  ```json
+  { "$schema": "https://openapi.vercel.sh/vercel.json",
+    "functions": { "main.py": { "maxDuration": 60 } } }
+  ```
+- Environment: `NETMIRROR_BASE=https://net79.cc` (optional; this is the default).
+  Optional: `PROXY_ALLOWED_HOSTS`, `SSL_CA_BUNDLE`, `HTTP(S)_PROXY`.
+- Deploy: connect the repo, framework preset "Other", no build step. Redeploy after changing `main.py`.
+
+### Render
+
+The included `Procfile` runs:
+```
+web: uvicorn main:app --host 0.0.0.0 --port $PORT
+```
+Create a **Python** web service pointed at this repo, set the same env vars. Make sure the service is actually running **this** repo (verify `GET /health` returns `{"service":"netmirror-api"}`).
+
+### Local
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+uvicorn main:app --reload --port 8000
+```
+
+`requirements.txt`: `fastapi>=0.115.0`, `uvicorn[standard]>=0.30.0`, `httpx>=0.27.0`.
+
+---
+
+## 11. Build-the-app blueprint
+
+A complete client needs these screens and behaviors.
+
+### Screens
+
+1. **Home** — top nav from `/tabs`; a hero from `/hero`; horizontal rails from `/home`. Each card: poster, title, year.
+2. **Category / Explore** — for `kind:*` tabs call `/curated/{tab}`; for a language section call `/explore/{category}` with infinite scroll using `page`→`totalPages`.
+3. **Browse / Discover** — `/discover` with filter chips (type, genre, year, country, platform) and infinite scroll.
+4. **Search** — `/search?q=` with debounce; show a Play affordance only when `streamable`.
+5. **Detail** — `/title/{type}/{tmdbId}`; hero backdrop, synopsis, cast, `recommendations`; for TV show seasons (`/season/{type}/{id}/{season}`) and episodes; playability from `catalog.streamable`.
+6. **Player** — `/stream` resolution with the fallback chain (§7.2); quality menu from `streams[]`; subtitle menu from `captions[]`; language menu from `availableLanguages`/`dubs`.
+7. **Continue watching / Favorites** — persist locally (localStorage / SQLite).
+
+### TypeScript types (generate from responses)
+
+```ts
+type MediaType = "movie" | "tv";
+
+interface Card {
+  tmdbId: number;            // 0 or negative for some native items
+  type: MediaType;
+  title: string;
+  year?: string | null;
+  poster?: string | null;
+  backdrop?: string | null;
+  rating?: number | null;
+  overview?: string | null;
+  streamable?: boolean | null;
+  subjectId?: string | null;
+  detailPath?: string | null;
+  source?: string | null;
+}
+
+interface Rail { key?: string; title: string; items: Card[]; auto?: string; ranked?: boolean }
+interface ListResponse { ok: boolean; page: number; totalPages: number; totalResults?: number; items: Card[] }
+
+interface Stream {
+  resolution: number | null;
+  size: number | null;
+  codec?: string | null;
+  url: string;
+  proxyUrl: string;
+  proxyPath: string;
+  upstreamProxyUrl: string | null;
+  upstreamProxyDirect: string | null;
+}
+interface Caption { lang?: string; name?: string; url: string; proxyUrl: string }
+interface StreamResponse {
+  ok: boolean; title?: string; year?: string; language?: string;
+  season?: number | null; episode?: number | null;
+  availableLanguages: string[];
+  streams: Stream[]; selected: Stream | null;
+  mp4: string | null; proxyUrl: string | null; upstreamProxyUrl: string | null;
+  fallbackChain: string[];
+  captions: Caption[]; dubs: { subjectId: string; language: string; detailPath: string }[];
+}
+```
+
+### Fetch helper
+
+```ts
+const BASE = "https://zxkai-tv.vercel.app"; // put in config/env, never hardcode per-deploy hosts
+async function api<T>(path: string, params: Record<string, unknown> = {}): Promise<T> {
+  const q = new URLSearchParams(
+    Object.entries(params)
+      .filter(([, v]) => v !== undefined && v !== null && v !== "")
+      .map(([k, v]) => [k, String(v)])
+  ).toString();
+  const res = await fetch(`${BASE}${path}${q ? "?" + q : ""}`);
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.reason || `HTTP ${res.status}`);
+  return data as T;
+}
+```
+
+### Player component (pseudocode React)
+
+```tsx
+function Player({ title }: { title: { tmdbId?: number; subjectId?: string; type: MediaType; season?: number; episode?: number } }) {
+  const [state, setState] = useState<"loading"|"playing"|"error">("loading");
+  const [stream, setStream] = useState<StreamResponse | null>(null);
+  const [src, setSrc] = useState<string | null>(null);
+
+  const resolve = useCallback(async () => {
+    setState("loading");
+    try {
+      const s = await api<StreamResponse>("/stream", {
+        tmdbId: title.tmdbId, subjectId: title.subjectId, type: title.type,
+        season: title.season, episode: title.episode, quality: "best", fresh: true,
+      });
+      setStream(s);
+      const chain = [s.selected?.url, s.selected?.proxyUrl, s.selected?.upstreamProxyUrl].filter(Boolean) as string[];
+      await tryChain(chain);
+    } catch { setState("error"); }
+  }, [title]);
+
+  async function tryChain(chain: string[]) {
+    for (const candidate of chain) {
+      try {
+        setSrc(candidate);
+        await waitForPlayable(candidate); // resolves on 'loadeddata', rejects on error/429/timeout
+        setState("playing");
+        return;
+      } catch {}
+    }
+    setState("error");
+  }
+
+  useEffect(() => { resolve(); }, [resolve]);
+  // render <video src={src} controls crossOrigin="anonymous" /> + subtitle tracks from stream.captions
+}
+```
+
+### UX rules
+
+- Show skeletons while loading; never render a raw error object.
+- If `streamable === false`, replace the Play button with a clear "Not available to stream" label.
+- Debounce search (~350 ms); cache lists per `(endpoint, page)`.
+- Re-resolve `/stream` on each play and after `429`/expiry; keep the player resilient via the fallback chain.
+- Persist favorites/continue-watching locally; store `subjectId`/`tmdbId`+`type` so playback works offline of search.
+
+---
+
+## 12. Known limitations
+
+- Playability varies per title (~half of catalog). Always gate on `catalog.streamable` / search `streamable` / `/streamable`.
+- Some `catalog.variants` values are noisy; use `/variants` for languages.
+- `/discover` and `/trending` items lack `subjectId`/`streamable`; hydrate via `/title`.
+- Native items (`/home`, `/curated`, `/explore`) use `subjectId` and often `tmdbId: 0` or negative — **do not** route them through `/title`.
+- Media CDN can return `429` under rate limiting / IP restrictions; use the fallback chain and retries.
+- Curated tab ids are case-sensitive; a few tabs can be empty.
+
+---
+
+## 13. Quick reference
+
+```bash
+BASE=https://zxkai-tv.vercel.app
+
+curl "$BASE/health"
+curl "$BASE/tabs"
+curl "$BASE/home"
+curl "$BASE/explore/hindi?page=1"
+curl "$BASE/discover?type=tv&genre=anime&page=1"
+curl "$BASE/search?q=inception"
+curl "$BASE/title/movie/27205"
+curl "$BASE/season/tv/1396/1"
+curl "$BASE/variants?tmdbId=1396&type=tv"
+curl "$BASE/streamable?items=movie:27205,tv:1396"
+curl "$BASE/stream?tmdbId=27205&type=movie&quality=1080"
+curl "$BASE/stream?tmdbId=1396&type=tv&season=1&episode=1&lang=Hindi"
+curl "$BASE/stream?subjectId=1725055311972548808&type=tv&dp=the-wonderfools-efSi79QLq32&season=1&episode=1"
+```

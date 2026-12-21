@@ -1,9 +1,11 @@
 import asyncio
+import html
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from fastapi import FastAPI, Path, Query, Request
@@ -67,6 +69,23 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
+
+EXPLORE_CATEGORIES: dict[str, str] = {
+    "all": "All titles",
+    "movie": "Movies",
+    "tv": "Series",
+    "english": "English",
+    "hindi": "Hindi",
+    "hindi-dubbed": "Hindi Dubbed",
+    "japanese": "Japanese",
+    "kannada": "Kannada",
+    "korean": "Korean",
+    "malayalam": "Malayalam",
+    "tamil": "Tamil",
+    "tamil-dubbed": "Tamil Dubbed",
+    "telugu": "Telugu",
+    "telugu-dubbed": "Telugu Dubbed",
+}
 
 
 def _new_client() -> httpx.AsyncClient:
@@ -294,6 +313,7 @@ def _pick_variant(
 def _normalize_streams(
     data: dict[str, Any],
     base_url: str,
+    extra_qualities: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     streams: list[dict[str, Any]] = []
     seen: set[tuple[str, Optional[int]]] = set()
@@ -303,7 +323,8 @@ def _normalize_streams(
         if not url or not isinstance(url, str):
             return
         resolution = _to_int(raw.get("resolution") or raw.get("res"))
-        key = (url, resolution)
+        base_path = urlparse(url).path or url
+        key = (base_path, resolution)
         if key in seen:
             return
         seen.add(key)
@@ -325,6 +346,10 @@ def _normalize_streams(
 
     if data.get("mp4"):
         add({"url": data["mp4"], "resolution": data.get("resolution")})
+
+    for quality in extra_qualities or []:
+        if isinstance(quality, dict) and quality.get("url"):
+            add(quality)
 
     streams.sort(key=lambda s: s.get("resolution") or 0, reverse=True)
     return streams
@@ -388,6 +413,114 @@ def _select_stream(
     return min(streams, key=lambda s: s.get("resolution") or 0)
 
 
+def _parse_explore_page(
+    markup: str, category: str, page: int
+) -> tuple[list[dict[str, Any]], Optional[int], Optional[int]]:
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for chunk in markup.split('<a href="/native/')[1:]:
+        href_end = chunk.find('"')
+        if href_end == -1:
+            continue
+        href = "/native/" + chunk[:href_end]
+        path = _absolute_upstream(href)
+        parsed = urlparse(path)
+        parts = [p for p in parsed.path.split("/") if p]
+        subject_id = parts[1] if len(parts) > 1 else None
+        if not subject_id or subject_id in seen:
+            continue
+        seen.add(subject_id)
+        tail = chunk[href_end:]
+
+        detail_path = ""
+        title = ""
+        try:
+            query = parse_qs(parsed.query)
+            detail_path = (query.get("dp") or [""])[0]
+            title = (query.get("t") or [""])[0].replace("+", " ")
+        except Exception:
+            pass
+
+        poster_match = re.search(r'<img[^>]+src="([^"]+)"', tail)
+        poster = html.unescape(poster_match.group(1)) if poster_match else None
+
+        name_match = re.search(
+            r'line-clamp-2[^>]*>([^<]+)</div>', tail
+        )
+        if name_match:
+            title = html.unescape(name_match.group(1)).strip()
+
+        meta_match = re.search(
+            r'<span>(\d{4})</span>\s*<span[^>]*>([^<]+)</span>', tail
+        )
+        year = meta_match.group(1) if meta_match else None
+        media_type = meta_match.group(2).strip() if meta_match else None
+        if media_type:
+            lowered = media_type.lower()
+            if "series" in lowered:
+                media_type = "tv"
+            elif "movie" in lowered:
+                media_type = "movie"
+
+        items.append(
+            {
+                "subjectId": subject_id,
+                "detailPath": detail_path,
+                "title": title or None,
+                "year": year,
+                "type": media_type,
+                "poster": poster,
+                "source": "native",
+            }
+        )
+
+    total_titles = None
+    count_match = re.search(r"([\d,]+)\s+titles", markup)
+    if count_match:
+        total_titles = _to_int(count_match.group(1).replace(",", ""))
+
+    page_match = re.search(r"Page\s+\d+\s+of\s+(\d+)", markup)
+    total_pages = _to_int(page_match.group(1)) if page_match else None
+
+    return items, total_pages, total_titles
+
+
+async def _fetch_proxy_token(
+    client: httpx.AsyncClient,
+    subject_id: Optional[str],
+    detail_path: Optional[str],
+) -> Optional[str]:
+    if not subject_id:
+        return None
+    page_url = f"{NETMIRROR_BASE}/native/{quote(str(subject_id), safe='')}"
+    params = {"dp": detail_path} if detail_path else None
+    try:
+        response = await client.get(page_url, params=params)
+    except httpx.HTTPError:
+        return None
+    if response.status_code >= 400:
+        return None
+    token_match = re.search(r'data-px="([^"]*)"', response.text)
+    if not token_match:
+        return None
+    token = html.unescape(token_match.group(1)).strip()
+    if not token:
+        return None
+    if not token.startswith("&"):
+        token = "&" + token.lstrip("&")
+    return token
+
+
+def _build_upstream_proxy(token: Optional[str], media_url: str) -> Optional[str]:
+    if not token or not media_url:
+        return None
+    return (
+        f"{NETMIRROR_BASE}/api/proxy/video?url="
+        f"{quote(media_url, safe='')}{token}"
+    )
+
+
 @app.get("/health")
 async def health():
     return {"ok": True, "service": "netmirror-api", "version": app.version}
@@ -417,10 +550,14 @@ async def root(
                 "trending": "/trending?window=week",
                 "home": "/home",
                 "hero": "/hero",
+                "tabs": "/tabs",
                 "curated": "/curated/trending",
+                "explore": "/explore/hindi?page=1",
+                "exploreCategories": "/explore/categories",
                 "title": "/title/movie/597",
                 "season": "/season/tv/1396/1",
                 "variants": "/variants?tmdbId=597&type=movie",
+                "streamable": "/streamable?items=movie:27205,tv:1396",
                 "stream": "/stream?tmdbId=597&type=movie&quality=1080",
                 "proxy": "/proxy?url=https://...",
             },
@@ -613,6 +750,137 @@ async def curated(
     return await _upstream_json(client, f"/api/catalog/curated/{tab}")
 
 
+@app.get("/tabs")
+async def tabs():
+    client = _get_client()
+    data = await _upstream_json(client, "/api/catalog/tabs")
+    items = data.get("tabs") or []
+    return {"ok": True, "totalTabs": len(items), "tabs": items}
+
+
+@app.get("/explore/categories")
+async def explore_categories():
+    return {
+        "ok": True,
+        "categories": [
+            {"slug": slug, "label": label}
+            for slug, label in EXPLORE_CATEGORIES.items()
+        ],
+    }
+
+
+@app.get("/explore/{category}")
+async def explore(
+    category: str = Path(..., min_length=1, max_length=40),
+    page: int = Query(1, ge=1),
+):
+    slug = category.strip().lower()
+    if slug not in EXPLORE_CATEGORIES:
+        raise ApiError(
+            400,
+            f"Unknown explore category '{category}'. Use one of: "
+            + ", ".join(EXPLORE_CATEGORIES.keys()),
+            {"categories": list(EXPLORE_CATEGORIES.keys())},
+        )
+    client = _get_client()
+    try:
+        response = await client.get(
+            f"{NETMIRROR_BASE}/explore/{slug}", params={"page": page}
+        )
+    except httpx.TimeoutException:
+        raise ApiError(504, "Upstream request timed out")
+    except httpx.RequestError as exc:
+        raise ApiError(502, f"Network error: {str(exc)[:150]}")
+
+    if response.status_code >= 400:
+        raise ApiError(
+            502, f"Upstream HTTP {response.status_code} while loading explore page"
+        )
+
+    items, total_pages, total_titles = _parse_explore_page(
+        response.text, slug, page
+    )
+    return {
+        "ok": True,
+        "category": slug,
+        "label": EXPLORE_CATEGORIES[slug],
+        "page": page,
+        "totalPages": total_pages,
+        "totalTitles": total_titles,
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.get("/streamable")
+async def streamable(
+    items: str = Query(
+        ...,
+        min_length=3,
+        description="Comma-separated type:tmdbId pairs, e.g. movie:597,tv:1396",
+    ),
+    limit: int = Query(40, ge=1, le=60),
+):
+    raw_items = [part.strip() for part in items.split(",") if part.strip()]
+    if not raw_items:
+        raise ApiError(400, "Provide at least one type:tmdbId pair")
+    if len(raw_items) > limit:
+        raise ApiError(
+            400,
+            f"Too many items ({len(raw_items)}). Max {limit} per request; split into batches",
+        )
+
+    parsed: list[tuple[str, int]] = []
+    for entry in raw_items:
+        parts = re.split(r"[:/-]", entry, maxsplit=1)
+        if len(parts) != 2:
+            raise ApiError(400, f"Invalid item '{entry}'. Use type:tmdbId")
+        media_type, tmdb_raw = parts[0].strip().lower(), parts[1].strip()
+        if media_type not in ("movie", "tv"):
+            raise ApiError(400, f"Invalid type in '{entry}'. Use movie or tv")
+        tmdb_id = _to_int(tmdb_raw)
+        if not tmdb_id or tmdb_id <= 0:
+            raise ApiError(400, f"Invalid tmdbId in '{entry}'")
+        parsed.append((media_type, tmdb_id))
+
+    client = _get_client()
+    semaphore = asyncio.Semaphore(12)
+
+    async def check(media_type: str, tmdb_id: int) -> dict[str, Any]:
+        async with semaphore:
+            try:
+                data = await _upstream_json(
+                    client, f"/api/catalog/title/{media_type}/{tmdb_id}"
+                )
+            except ApiError as exc:
+                return {
+                    "type": media_type,
+                    "tmdbId": tmdb_id,
+                    "streamable": None,
+                    "error": exc.reason,
+                }
+        catalog = data.get("catalog") or {}
+        return {
+            "type": media_type,
+            "tmdbId": tmdb_id,
+            "title": data.get("title"),
+            "streamable": bool(catalog.get("streamable")),
+            "subjectId": catalog.get("subjectId"),
+            "detailPath": catalog.get("detailPath"),
+        }
+
+    results = await asyncio.gather(
+        *(check(media_type, tmdb_id) for media_type, tmdb_id in parsed)
+    )
+    streamable_count = sum(1 for item in results if item.get("streamable"))
+    return {
+        "ok": True,
+        "requested": len(parsed),
+        "streamableCount": streamable_count,
+        "items": results,
+    }
+
+
 @app.get("/title/{media_type}/{tmdb_id}")
 async def title(
     media_type: str = Path(..., pattern="^(movie|tv)$"),
@@ -706,6 +974,7 @@ async def stream(
         ]
 
     embed_data: Optional[dict[str, Any]] = None
+    download_data: Optional[dict[str, Any]] = None
     streams: list[dict[str, Any]] = []
     last_reason = "No playable streams found for this title"
     last_status = 404
@@ -739,9 +1008,21 @@ async def stream(
             last_status = 502
             continue
 
-        candidate_streams = _normalize_streams(data, _base_url(request))
+        di_params: dict[str, Any] = {"subjectId": sid, "_": int(time.time())}
+        if type == "tv":
+            di_params["se"] = selected_season
+            di_params["ep"] = selected_episode
+        try:
+            extra_info = await _upstream_json(client, "/api/download-info", di_params)
+        except ApiError:
+            extra_info = {}
+
+        candidate_streams = _normalize_streams(
+            data, _base_url(request), extra_info.get("qualities")
+        )
         if candidate_streams:
             embed_data = data
+            download_data = extra_info if extra_info.get("ok") else None
             streams = candidate_streams
             chosen_variant = {
                 **candidate,
@@ -756,8 +1037,27 @@ async def stream(
     if not embed_data or not streams:
         raise ApiError(last_status, last_reason)
 
+    proxy_token = await _fetch_proxy_token(
+        client,
+        embed_data.get("subjectId") or chosen_variant.get("subjectId"),
+        embed_data.get("dp") or chosen_variant.get("detailPath"),
+    )
+    for item in streams:
+        upstream_proxy = _build_upstream_proxy(proxy_token, item["url"])
+        item["upstreamProxyDirect"] = upstream_proxy
+        if upstream_proxy:
+            path = _proxy_path(upstream_proxy)
+            item["upstreamProxyUrl"] = _base_url(request) + path
+            item["upstreamProxyPath"] = path
+        else:
+            item["upstreamProxyUrl"] = None
+            item["upstreamProxyPath"] = None
+
     selected_stream = _select_stream(streams, quality)
-    captions = _normalize_captions(embed_data, _base_url(request))
+    captions = _normalize_captions(
+        embed_data if embed_data.get("captions") else (download_data or {}),
+        _base_url(request),
+    )
     dubs = _normalize_dubs(embed_data)
 
     available_variants = []
@@ -803,6 +1103,11 @@ async def stream(
         "streams": streams,
         "selected": selected_stream,
         "mp4": selected_stream.get("url") if selected_stream else None,
+        "proxyUrl": selected_stream.get("proxyUrl") if selected_stream else None,
+        "upstreamProxyUrl": selected_stream.get("upstreamProxyUrl")
+        if selected_stream
+        else None,
+        "fallbackChain": ["url", "proxyUrl", "upstreamProxyUrl"],
         "captions": captions,
         "dubs": dubs,
     }
