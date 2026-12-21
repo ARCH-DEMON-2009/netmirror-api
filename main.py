@@ -11,7 +11,12 @@ import httpx
 from fastapi import FastAPI, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 
 NETMIRROR_BASE = os.environ.get("NETMIRROR_BASE", "https://net79.cc").rstrip("/")
 
@@ -194,6 +199,32 @@ def _base_url(request: Request) -> str:
 
 def _proxy_path(url: str) -> str:
     return f"/proxy?url={quote(url, safe='')}"
+
+
+def _watch_url(
+    request: Request,
+    tmdb_id: Optional[int],
+    subject_id: Optional[str],
+    media_type: str,
+    season: Optional[int],
+    episode: Optional[int],
+    language: Optional[str],
+    quality: Optional[str],
+) -> str:
+    params: dict[str, str] = {"type": media_type}
+    if tmdb_id is not None:
+        params["tmdbId"] = str(tmdb_id)
+    if subject_id:
+        params["subjectId"] = str(subject_id)
+    if media_type == "tv" and season is not None and episode is not None:
+        params["season"] = str(season)
+        params["episode"] = str(episode)
+    if language:
+        params["lang"] = language
+    if quality:
+        params["quality"] = str(quality)
+    query = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
+    return f"{_base_url(request)}/watch?{query}"
 
 
 def _to_int(value: Any, default: Optional[int] = None) -> Optional[int]:
@@ -559,6 +590,7 @@ async def root(
                 "variants": "/variants?tmdbId=597&type=movie",
                 "streamable": "/streamable?items=movie:27205,tv:1396",
                 "stream": "/stream?tmdbId=597&type=movie&quality=1080",
+                "watch": "/watch?tmdbId=597&type=movie",
                 "proxy": "/proxy?url=https://...",
             },
         }
@@ -1108,6 +1140,7 @@ async def stream(
         if selected_stream
         else None,
         "fallbackChain": ["url", "proxyUrl", "upstreamProxyUrl"],
+        "watchUrl": _watch_url(request, tmdbId, subjectId, type, selected_season, selected_episode, chosen_variant.get("language") if chosen_variant else None, quality),
         "captions": captions,
         "dubs": dubs,
     }
@@ -1116,8 +1149,211 @@ async def stream(
 app.add_api_route("/play", stream, methods=["GET"])
 
 
+WATCH_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetMirror Player</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0b0b0f; color: #e9e9ee; font: 14px/1.5 system-ui, sans-serif; }
+  header { padding: 12px 16px; border-bottom: 1px solid #23232c; display: flex; gap: 12px; align-items: center; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 700; }
+  header .title { color: #9a9aa8; font-size: 13px; }
+  #wrap { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  video { width: 100%; background: #000; border-radius: 10px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
+  button, select { background: #1b1b24; color: #e9e9ee; border: 1px solid #2e2e3a; border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer; }
+  button.active { border-color: #ff6b00; color: #ff8a33; }
+  .status { margin-top: 10px; font-size: 13px; }
+  .status.err { color: #ff6b6b; }
+  .status.ok { color: #59d17f; }
+  #log { margin-top: 14px; background: #12121a; border: 1px solid #23232c; border-radius: 10px; padding: 12px; font: 12px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; color: #9a9aa8; max-height: 220px; overflow: auto; }
+  .hint { color: #6f6f80; font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NetMirror Player</h1>
+  <span class="title" id="heading"></span>
+</header>
+<div id="wrap">
+  <video id="video" controls playsinline preload="metadata"></video>
+  <div class="row">
+    <label>Quality <select id="quality"></select></label>
+    <span id="langs"></span>
+    <button id="reload">Reload stream</button>
+  </div>
+  <div id="status" class="status"></div>
+  <div class="hint">If this plays here but not in your app, your app/iframe is the problem. If it fails here too, the CDN is blocking your network.</div>
+  <div id="log">Ready.</div>
+</div>
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const get = (k, d) => (params.get(k) !== null ? params.get(k) : (d !== undefined ? d : ""));
+  const video = document.getElementById("video");
+  const statusEl = document.getElementById("status");
+  const logEl = document.getElementById("log");
+  const qualityEl = document.getElementById("quality");
+  const langsEl = document.getElementById("langs");
+  const heading = document.getElementById("heading");
+
+  let state = { streams: [], captions: [], selected: null, langs: [], meta: {} };
+
+  function log(msg) {
+    const t = new Date().toLocaleTimeString();
+    logEl.textContent += "\\n[" + t + "] " + msg;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  function setStatus(msg, cls) {
+    statusEl.textContent = msg || "";
+    statusEl.className = "status" + (cls ? " " + cls : "");
+  }
+
+  function streamQuery(extra) {
+    const q = new URLSearchParams();
+    ["tmdbId", "subjectId", "type", "season", "episode", "lang", "quality", "dp"].forEach(k => {
+      const v = get(k);
+      if (v !== "") q.set(k, v);
+    });
+    q.set("fresh", "true");
+    if (extra) for (const k in extra) q.set(k, extra[k]);
+    return q.toString();
+  }
+
+  async function loadStream(extra) {
+    setStatus("Resolving stream…");
+    log("GET /stream?" + streamQuery(extra));
+    let data;
+    try {
+      const res = await fetch("/stream?" + streamQuery(extra), { cache: "no-store" });
+      data = await res.json();
+      if (!res.ok || data.ok === false) throw new Error(data.reason || ("HTTP " + res.status));
+    } catch (e) {
+      log("resolve error: " + e.message);
+      setStatus("Could not resolve a stream: " + e.message, "err");
+      return;
+    }
+    state.streams = data.streams || [];
+    state.captions = data.captions || [];
+    state.selected = data.selected || state.streams[0] || null;
+    state.langs = data.availableLanguages || [];
+    state.meta = data;
+    heading.textContent = (data.title || "") + (data.year ? " (" + data.year + ")" : "") +
+      (data.season ? " · S" + data.season + "E" + data.episode : "");
+    log("resolved: " + state.streams.length + " quality option(s), " +
+        state.captions.length + " subtitle(s), language=" + (data.language || "?"));
+    renderQualities();
+    renderLangs();
+    if (state.selected) playStream(state.selected);
+    else setStatus("No playable streams returned.", "err");
+  }
+
+  function renderQualities() {
+    qualityEl.innerHTML = "";
+    state.streams.forEach((s, i) => {
+      const opt = document.createElement("option");
+      opt.value = String(i);
+      opt.textContent = (s.resolution ? s.resolution + "p" : "auto") + (s.size ? " · " + fmtSize(s.size) : "");
+      qualityEl.appendChild(opt);
+    });
+    const idx = state.streams.indexOf(state.selected);
+    if (idx >= 0) qualityEl.value = String(idx);
+  }
+  function fmtSize(b) { const gb = b / 1e9; return gb >= 1 ? gb.toFixed(1) + " GB" : (b / 1e6).toFixed(0) + " MB"; }
+
+  function renderLangs() {
+    langsEl.innerHTML = "";
+    state.langs.forEach(lang => {
+      const b = document.createElement("button");
+      b.textContent = lang;
+      if ((state.meta.language || "").toLowerCase() === lang.toLowerCase()) b.className = "active";
+      b.onclick = () => loadStream({ lang: lang });
+      langsEl.appendChild(b);
+    });
+  }
+
+  // Try direct CDN → this API proxy → upstream proxy. First that plays wins.
+  function candidatesFor(s) {
+    const list = [];
+    if (s.url) list.push({ src: s.url, label: "direct CDN" });
+    if (s.proxyUrl) list.push({ src: s.proxyUrl, label: "api proxy" });
+    if (s.upstreamProxyUrl) list.push({ src: s.upstreamProxyUrl, label: "upstream proxy" });
+    return list;
+  }
+
+  function playStream(s) {
+    const cands = candidatesFor(s);
+    let i = 0;
+    const tryNext = () => {
+      if (i >= cands.length) {
+        setStatus("All sources failed. The CDN may be blocking this network or the URL expired. Try Reload.", "err");
+        log("all sources failed for " + (s.resolution || "auto"));
+        return;
+      }
+      const c = cands[i++];
+      log("try " + c.label + ": " + c.src.slice(0, 90) + "…");
+      setStatus("Trying " + c.label + "…");
+      video.src = c.src;
+      video.load();
+      const onErr = () => { video.removeEventListener("error", onErr); log(c.label + " failed"); tryNext(); };
+      video.addEventListener("error", onErr);
+      video.play().then(() => {
+        video.removeEventListener("error", onErr);
+        setStatus("Playing via " + c.label + (s.resolution ? " (" + s.resolution + "p)" : ""), "ok");
+        log("playing via " + c.label);
+      }).catch(() => { /* autoplay may be blocked; error handler or controls handle it */ });
+    };
+    attachCaptions(s);
+    tryNext();
+  }
+
+  function attachCaptions(s) {
+    Array.from(video.querySelectorAll("track")).forEach(t => t.remove());
+    state.captions.slice(0, 40).forEach((cap, idx) => {
+      const track = document.createElement("track");
+      track.kind = "subtitles";
+      track.label = cap.name || cap.lang || ("Sub " + (idx + 1));
+      track.srclang = cap.lang || "und";
+      track.src = cap.proxyUrl || cap.url;
+      if (idx === 0) track.default = true;
+      video.appendChild(track);
+    });
+  }
+
+  qualityEl.onchange = () => { const s = state.streams[Number(qualityEl.value)]; if (s) { state.selected = s; playStream(s); } };
+  document.getElementById("reload").onclick = () => loadStream();
+
+  video.addEventListener("error", () => {
+    if (!video.currentSrc) return;
+    log("video element error, code=" + (video.error && video.error.code));
+  });
+
+  loadStream();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/watch", response_class=HTMLResponse)
+async def watch():
+    return HTMLResponse(WATCH_HTML)
+
+
+app.add_api_route("/player", watch, methods=["GET"])
+
+
 @app.api_route("/proxy", methods=["GET", "HEAD"])
-async def proxy(request: Request, url: str = Query(..., min_length=1)):
+async def proxy(
+    request: Request,
+    url: str = Query(..., min_length=1),
+    referer: Optional[str] = Query(None, description="Optional Referer to send upstream"),
+):
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ApiError(400, "Invalid URL scheme")
@@ -1132,6 +1368,9 @@ async def proxy(request: Request, url: str = Query(..., min_length=1)):
         fwd["Range"] = request.headers["range"]
     if "if-range" in request.headers:
         fwd["If-Range"] = request.headers["if-range"]
+    ref = referer or NETMIRROR_BASE + "/"
+    if ref.startswith("http://") or ref.startswith("https://"):
+        fwd["Referer"] = ref
 
     method = "HEAD" if request.method == "HEAD" else "GET"
     upstream_request = client.build_request(method, url, headers=fwd)

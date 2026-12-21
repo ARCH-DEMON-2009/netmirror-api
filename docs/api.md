@@ -75,6 +75,7 @@ All examples below use `BASE=https://zxkai-tv.vercel.app`. Never hardcode a prev
 | `GET /streamable?items=movie:597,tv:1396` | Batch-check playability (max 60) |
 | `GET /stream` | **Resolve playable streams** (multi-quality, captions, dubs, proxy fallbacks) |
 | `GET /play` | Alias of `/stream` |
+| `GET /watch` | Built-in HTML player page (plays from the user's browser IP) |
 | `GET /proxy?url=` | Range-enabled CORS proxy for media + subtitles |
 
 ---
@@ -387,6 +388,7 @@ Response (abridged):
   "proxyUrl": "https://zxkai-tv.vercel.app/proxy?url=...",
   "upstreamProxyUrl": "https://zxkai-tv.vercel.app/proxy?url=https%3A%2F%2Fnet79.cc%2Fapi%2Fproxy%2Fvideo...",
   "fallbackChain": ["url", "proxyUrl", "upstreamProxyUrl"],
+  "watchUrl": "https://zxkai-tv.vercel.app/watch?type=movie&tmdbId=27205&lang=Default",
   "captions": [
     { "lang": "en", "name": "English",
       "url": "https://cacdn.hakunaymatata.com/subtitle/....srt?Policy=...",
@@ -405,12 +407,14 @@ Key fields:
 
 ### 7.2 Playback fallback chain (implement this in the player)
 
-Signed URLs are short-lived (~10 min) and the CDN may rate-limit. Try, in order, for `selected`:
+> **Critical:** the media hosts (`*.hakunaymatata.com`) **block datacenter/server IPs** — they return `429` to this API's server, to Vercel's serverless functions, and to the provider's own proxy. They serve bytes normally to **residential/mobile client IPs**. Therefore **the player must fetch the video from the end user's browser/device (directly), not through any server-side proxy.** The direct `stream.url` is CORS-enabled (`Access-Control-Allow-Origin: *`) for exactly this purpose.
+
+Try, in order, for `selected`:
 
 ```
-1. stream.url               → direct CDN (fastest; CORS-enabled, Range works)
-2. stream.proxyUrl          → this API's /proxy wrapping the CDN URL
-3. stream.upstreamProxyUrl  → this API's /proxy wrapping the provider's own proxy
+1. stream.url               → direct CDN, fetched by the user's browser (fastest; Range works)
+2. stream.proxyUrl          → this API's /proxy (server-side; may 429 from datacenter IPs)
+3. stream.upstreamProxyUrl  → this API's /proxy wrapping the provider proxy (same caveat)
 ```
 
 Player logic:
@@ -420,7 +424,7 @@ async function play(title) {
   // Re-resolve right before playback so signed URLs are fresh.
   const s = await getJSON(`/stream?${toQuery(title)}`);
   const candidates = [
-    s.selected.url,
+    s.selected.url,              // ← direct, from the user's browser: primary
     s.selected.proxyUrl,
     s.selected.upstreamProxyUrl,
   ].filter(Boolean);
@@ -433,22 +437,25 @@ async function play(title) {
 }
 ```
 
-- Re-call `/stream` (with `fresh=true`) when a URL 403s/expires, or on each `play` click.
-- Use `selected.proxyUrl` for `<video>` if the direct host is blocked by CORS in the browser (most CDN hosts do send `Access-Control-Allow-Origin: *`, so direct usually works).
+- **Always try `selected.url` first from the browser.** Reserved for cases where the client itself is blocked should you fall back to the proxies.
+- Re-call `/stream` on each `play` click and after any failure, so signed URLs are fresh.
 - For TV, re-resolve `/stream` per episode.
+- If you want a zero-code sanity check, open `watchUrl` (`GET /watch?...`) in a **new browser tab** — it plays the same URLs from the browser and prints a per-source attempt log. If it plays there but not in your app, the problem is your app/iframe (e.g. CSP `media-src`, or embedding in a restricted preview iframe), not the API.
 
 ### 7.3 HTTP 429 handling (important)
 
-The media CDN (`*.hakunaymatata.com`) rate-limits aggressively and may return **`429 Too Many Requests`**, sometimes tied to the caller's IP/region. If you see `429`:
+The media CDN (`*.hakunaymatata.com`) rate-limits aggressively. A `429 Too Many Requests` almost always means the request came from a **blocked/datacenter IP** (a server or cloud function) rather than a user's device. From this API's server (and Vercel/Render function IPs) ALL media requests return `429`, including `GET /`. That is expected and is why playback must be browser-side.
+
+If a **client** still sees `429`:
 
 1. Retry the same URL after 1–3 s (exponential backoff, 2–3 tries).
-2. Switch to the next URL in the fallback chain (proxy → upstream proxy).
-3. Re-resolve `/stream?fresh=true` to mint a new signed URL.
+2. Switch to the next URL in the fallback chain.
+3. Re-resolve `/stream?fresh=true` to mint new URLs.
 4. As a last resort, show a friendly "try again in a moment" message.
 
-The `/proxy` endpoint itself also returns `429` (JSON `{ok:false,reason:"Upstream CDN rate limited this request"}`) when the CDN refuses, so the player should catch non-2xx responses from `proxyUrl` and continue down the chain.
+The `/proxy` endpoint returns `429` (JSON `{ok:false,reason:"Upstream CDN rate limited this request"}`) whenever the CDN refuses the server-side fetch, so catch non-2xx responses and continue down the chain.
 
-> Verified from the build sandbox: both the direct CDN and the provider proxy can 429 due to IP-based limiting. Captions and catalog/metadata endpoints are **not** rate-limited and always work. From a normal user device the media hosts typically serve bytes normally.
+> Verified from the build sandbox and from the deployed Vercel function: both the direct CDN and the provider proxy return `429` for server-originated requests (IP-based), while catalog, metadata and **subtitles** work everywhere. Browser/client playback of `stream.url` is the supported path.
 
 ### 7.4 Subtitles
 
@@ -475,6 +482,23 @@ curl -r 0-1023 "$BASE/proxy?url=https%3A%2F%2Fcacdn.hakunaymatata.com%2Fsubtitle
 - Returns `403` for non-allowlisted hosts.
 
 > If the upstream redirects to another host, the server follows it internally; the allowlist check applies to the initial `url`.
+
+### 7.6 `GET /watch` — built-in player page
+
+A ready-made HTML player that resolves `/stream` and plays **from the user's browser**, with automatic source fallback and a diagnostic log. Great for verifying playback without writing any client code.
+
+```
+GET /watch?tmdbId=27205&type=movie
+GET /watch?tmdbId=1396&type=tv&season=1&episode=1&lang=Hindi
+GET /watch?subjectId=1725055311972548808&type=tv&dp=the-wonderfools-efSi79QLq32&season=1&episode=1
+```
+
+Query params mirror `/stream` (`tmdbId`, `subjectId`, `type`, `season`, `episode`, `lang`, `quality`, `dp`). `/player` is an alias.
+
+- Open it in a **new browser tab** (not inside a restricted preview iframe).
+- It tries `url` → `proxyUrl` → `upstreamProxyUrl` per quality and logs each attempt.
+- If it plays here but not in your app, the API is fine and the issue is your client (CORS/CSP/iframe).
+- Every `/stream` response also contains a ready-to-use `watchUrl` field for the resolved title.
 
 ---
 
@@ -713,3 +737,4 @@ curl "$BASE/stream?tmdbId=27205&type=movie&quality=1080"
 curl "$BASE/stream?tmdbId=1396&type=tv&season=1&episode=1&lang=Hindi"
 curl "$BASE/stream?subjectId=1725055311972548808&type=tv&dp=the-wonderfools-efSi79QLq32&season=1&episode=1"
 ```
+**Play in a new browser tab:** open `https://zxkai-tv.vercel.app/watch?tmdbId=27205&type=movie` (the built-in player fetches video from your own device, which is required — see §7.2/§7.3).

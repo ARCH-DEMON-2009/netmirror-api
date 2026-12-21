@@ -23,6 +23,7 @@ FastAPI service powering a movies / series / anime streaming app: catalog browsi
 - `GET /variants?tmdbId=597&type=movie` — available languages / dubs
 - `GET /streamable?items=movie:27205,tv:1396` — batch playability (max 60)
 - `GET /stream?tmdbId=597&type=movie&quality=1080` — playable streams + captions + proxy fallbacks
+- `GET /watch?tmdbId=597&type=movie` — built-in HTML player (plays from the user's browser; required because media hosts block server IPs)
 - `GET /proxy?url=...` — allowlisted, Range-enabled media/subtitle proxy
 
 `/resolve` aliases `/variants`; `/play` aliases `/stream`.
