@@ -446,12 +446,17 @@ async function play(title) {
 
 The media CDN (`*.hakunaymatata.com`) rate-limits aggressively. A `429 Too Many Requests` almost always means the request came from a **blocked/datacenter IP** (a server or cloud function) rather than a user's device. From this API's server (and Vercel/Render function IPs) ALL media requests return `429`, including `GET /`. That is expected and is why playback must be browser-side.
 
+**What this API does internally:**
+- On every `/stream` request, if the first `/api/embed-direct` call returns `429`, the server retries once with `fresh=true`, minting new signed URLs that are valid for ~10 minutes.
+- If `embed-direct` returns `ok: false`, the server falls back to `/api/download-info?subjectId=...&_={timestamp}`, which returns fresh CDN URLs with cache-busting timestamps.
+- If **both** paths fail (server still gets 429 from the CDN), the API response includes a `watchUrl` field pointing to `GET /watch?...` — the built-in HTML player that plays from the user's browser, with automatic source fallback and a diagnostic log.
+
 If a **client** still sees `429`:
 
 1. Retry the same URL after 1–3 s (exponential backoff, 2–3 tries).
 2. Switch to the next URL in the fallback chain.
-3. Re-resolve `/stream?fresh=true` to mint new URLs.
-4. As a last resort, show a friendly "try again in a moment" message.
+3. Re-resolve `/stream?fresh=true` to mint new URLs (the API already does this internally).
+4. As a last resort, direct the user to open `/watch?...` in a browser tab — it plays from their IP and logs each attempt.
 
 The `/proxy` endpoint returns `429` (JSON `{ok:false,reason:"Upstream CDN rate limited this request"}`) whenever the CDN refuses the server-side fetch, so catch non-2xx responses and continue down the chain.
 
